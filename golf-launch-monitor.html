@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Bay One launch monitor</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Bay One">
+<meta name="claude:search" content="A golf swing analyzer and home golf simulator. Record or load a swing to see estimated speed and distance, or play shots on a 3D course.">
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/htm@3.1.1/dist/htm.umd.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/pose.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+body{background:#0b0d10;color:#f4f4f5;font-family:Inter,system-ui,sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+.num{font-family:Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+h1.num{font-size:1.25rem;font-weight:600}p.num{font-size:1rem;color:#a1a1aa}
+body button,body select,body .btn{background:#17191e;border:1px solid #2a2d34;border-radius:999px;padding:8px 18px;min-height:40px;display:inline-flex;align-items:center;justify-content:center;text-align:center;text-align-last:center;line-height:1.2;white-space:nowrap;font-size:.875rem;font-weight:500;cursor:pointer}
+button:hover,.btn:hover{border-color:#52525b}button.on{background:#f4f4f5;color:#0b0d10;border-color:#f4f4f5}
+video,canvas{border-radius:12px}
+body select,body input[type=number]{font-size:16px}
+body button,body .btn,body [role=button]{touch-action:manipulation;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
+</style></head><body><div id="root"></div>
+<script>
+const {useState,useRef,useEffect}=React, html=htm.bind(React.createElement);
+const YD=1.09361, MPH=2.23694;
+// speed mph, smash, launch deg, spin rpm, hand-to-clubhead speed ratio
+const CLUBS={Driver:[100,1.46,12,2600,4.6],'3W':[94,1.44,12,3500,4.4],'5i':[84,1.38,15,5000,4.1],'6i':[82,1.36,17,5800,4],'7i':[79,1.33,19,6500,3.9],'8i':[77,1.31,21,7500,3.8],'9i':[75,1.29,23,8200,3.7],PW:[72,1.25,26,9000,3.6],SW:[66,1.15,32,10000,3.5]};
+const COURSES={range:{name:'Driving range',holes:[{pin:150}]}};
+[['Pine Hollow',18],['Cedar Ridge',18],['Heron Lakes',18],['Stonebrook',18],['Eagle Bluff',18],['Maple Valley',18],
+ ['Fox Run',9],['Willow Creek',9],['Highland Park',9],['Sunset Links',9],['Birchwood',9],['Lakeside',9]].forEach(([name,n],c)=>{
+  const rand=i=>{const v=Math.sin((c+1)*97.3+i*13.7)*43758.5;return v-Math.floor(v)};
+  const pars=[4,3,4,5,4,3,4,4,5], trees=[['#2c5a2a','#376b2f','#47762f','#24492b'],['#1f4a3a','#2a5c46','#35684a','#1b3d33'],['#6b7a2c','#8a6a2a','#47762f','#a0562b']][c%3];
+  COURSES['c'+c]={name:`${name} (${n} holes)`,holes:Array.from({length:n},(_,i)=>{const par=pars[(i+c)%9];
+    return {par,pin:Math.round(par===3?125+rand(i)*75:par===4?310+rand(i)*130:475+rand(i)*75),side:rand(i+40)<.5?-1:1,water:rand(i+80)<.4,trees}})};
+});
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), rnd=a=>(Math.random()*2-1)*a;
+
+/* ---------- ball flight: gravity, drag, Magnus, wind ---------- */
+function fly({ball,launch,dir,spin,axis},wind){
+  const V=ball/MPH, a=launch*Math.PI/180, d=dir*Math.PI/180, t0=axis*Math.PI/180;
+  let p=[0,0,0], v=[V*Math.cos(a)*Math.sin(d),V*Math.sin(a),V*Math.cos(a)*Math.cos(d)], w=spin*Math.PI/30, apex=0, t=0;
+  const wa=wind.dir*Math.PI/180, W=[wind.mph/MPH*Math.sin(wa),0,wind.mph/MPH*Math.cos(wa)], pts=[[0,0,0]], dt=.005;
+  // lift axis: up, tilted right (+) or left (-) by the spin axis
+  while((p[1]>=0||t<.05)&&t<15){
+    const r=v.map((x,i)=>x-W[i]), s=Math.hypot(...r)||1, u=r.map(x=>x/s), S=w*.02135/s;
+    const Cd=.21+.3*Math.min(S,.6), Cl=Math.min(.3,.05+1.5*S), k=.0191*s*s;
+    let L=[Math.sin(t0),Math.cos(t0),0]; const dot=L[0]*u[0]+L[1]*u[1]+L[2]*u[2];
+    L=L.map((x,i)=>x-dot*u[i]); const n=Math.hypot(...L)||1;
+    const acc=u.map((x,i)=>k*(-Cd*x+Cl*L[i]/n)); acc[1]-=9.81;
+    v=v.map((x,i)=>x+acc[i]*dt); p=p.map((x,i)=>x+v[i]*dt); w*=Math.exp(-dt/25); t+=dt; apex=Math.max(apex,p[1]);
+    if(pts.length*.025<=t) pts.push([p[0]*YD,Math.max(0,p[1])*YD,p[2]*YD]);
+  }
+  const carry=p[2]*YD, desc=Math.atan2(-v[1],Math.hypot(v[0],v[2]));
+  const roll=Math.max(0,Math.hypot(v[0],v[2])*Math.cos(desc)**3*1.6-spin/1500);
+  return {pts,carry,total:carry+roll,offline:p[0]*YD,apex:apex*3*YD,roll,time:t};
+}
+
+/* ---------- 3D course ---------- */
+let AC; addEventListener('pointerdown',()=>{AC=AC||new (window.AudioContext||window.webkitAudioContext)();AC.resume()});
+function crack(){ if(!AC)return; const n=AC.sampleRate*.12|0,b=AC.createBuffer(1,n,AC.sampleRate),d=b.getChannelData(0);
+  for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*Math.exp(-i/(n*.08))+Math.sin(i*.35)*Math.exp(-i/(n*.15))*.4;
+  const s=AC.createBufferSource();s.buffer=b;s.connect(AC.destination);s.start() }
+function tex(w,h,paint,rx,ry){const c=document.createElement('canvas'),q=h>4?2:1;c.width=w*q;c.height=h*q;const cx=c.getContext('2d');cx.scale(q,q);paint(cx,w,h);
+  const t=new THREE.CanvasTexture(c);if(rx){t.wrapS=t.wrapT=THREE.RepeatWrapping;t.repeat.set(rx,ry)}t.anisotropy=8;return t}
+const grass=(base,stripe,rx,ry)=>tex(256,256,g=>{g.fillStyle=base;g.fillRect(0,0,256,256);if(stripe){const l=g.createLinearGradient(0,0,0,256);[[0,.9],[.45,.9],[.55,0],[.95,0],[1,.9]].forEach(([at,a])=>l.addColorStop(at,stripe.replace(/[\d.]+\)$/,(a*.16)+')')));g.fillStyle=l;g.fillRect(0,0,256,256)}
+  for(let i=0;i<260;i++){const x=Math.random()*256,y=Math.random()*256,r=6+Math.random()*22,c=Math.random()<.5?'30,60,20':'190,215,110',q=g.createRadialGradient(x,y,0,x,y,r);q.addColorStop(0,`rgba(${c},.09)`);q.addColorStop(1,`rgba(${c},0)`);g.fillStyle=q;g.fillRect(x-r,y-r,r*2,r*2)}
+  for(let i=0;i<2500;i++){g.fillStyle=Math.random()<.5?'rgba(0,0,0,.05)':'rgba(220,255,160,.05)';g.fillRect(Math.random()*256,Math.random()*256,1,2)}},rx,ry);
+const puff=col=>tex(128,128,g=>{const r=g.createRadialGradient(64,64,4,64,64,62);r.addColorStop(0,col);r.addColorStop(1,'rgba(255,255,255,0)');g.fillStyle=r;g.fillRect(0,0,128,128)});
+function makeScene(el,course){
+  const R=new THREE.WebGLRenderer({antialias:true});const dpr=Math.min(2,window.devicePixelRatio||1);R.setPixelRatio(dpr);let size0='';el.innerHTML='';el.appendChild(R.domElement);R.shadowMap.enabled=true;R.shadowMap.type=THREE.PCFSoftShadowMap;
+  const sc=new THREE.Scene();sc.fog=new THREE.Fog('#c4dbe8',220,1100);
+  sc.background=tex(4,512,g=>{const s=g.createLinearGradient(0,0,0,512);s.addColorStop(0,'#2f6fb8');s.addColorStop(.55,'#9cc8e8');s.addColorStop(1,'#dbe9ee');g.fillStyle=s;g.fillRect(0,0,4,512)});
+  const cam=new THREE.PerspectiveCamera(48,16/9,.3,2500);
+  sc.add(new THREE.HemisphereLight('#cfe6ff','#31502a',.75));const sun=new THREE.DirectionalLight('#fff1d0',.75);sun.position.set(-120,110,-20);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);sun.shadow.bias=-.0005;
+  Object.assign(sun.shadow.camera,{left:-180,right:180,top:220,bottom:-220,near:1,far:600});sun.shadow.camera.updateProjectionMatrix();sun.target.position.set(0,0,-170);sc.add(sun,sun.target);
+  const add=(geo,mat,x,y,z)=>{const m=new THREE.Mesh(geo,mat);m.position.set(x,y,-z);sc.add(m);return m};
+  const L=o=>new THREE.MeshLambertMaterial(o), B=o=>new THREE.MeshBasicMaterial({transparent:true,depthWrite:false,...o});
+  const flat=(geo,mat,x,y,z)=>{const m=add(geo,mat,x,y,z);m.rotation.x=-Math.PI/2;m.receiveShadow=!mat.transparent;return m};
+  const width=course.par?46:96;
+  flat(new THREE.PlaneGeometry(2400,2400),L({map:grass('#38602c',null,240,240)}),0,-.08,0);
+  flat(new THREE.PlaneGeometry(width+18,620),L({map:grass('#47762f',null,8,62)}),0,-.04,290);
+  flat(new THREE.PlaneGeometry(width,600),L({map:grass('#5a9138','rgba(190,230,120,.16)',width/12,30)}),0,0,290);
+  flat(new THREE.PlaneGeometry(8,7),L({color:'#356b3c'}),0,.02,0);
+  const sand=L({map:tex(64,64,g=>{g.fillStyle='#dcc994';g.fillRect(0,0,64,64);for(let i=0;i<700;i++){g.fillStyle='rgba(90,70,30,.2)';g.fillRect(Math.random()*64,Math.random()*64,1,1)}})});
+  const flags=[];
+  const green=(z,r)=>{flat(new THREE.CircleGeometry(r+3,48),L({color:'#58933a'}),0,.03,z);flat(new THREE.CircleGeometry(r,48),L({map:grass('#73b64c',null,4,4)}),0,.06,z);
+    flat(new THREE.CircleGeometry(.4,16),L({color:'#111'}),0,.08,z);
+    add(new THREE.CylinderGeometry(.09,.09,7,8),L({color:'#fff'}),0,3.5,z);
+    const geo=new THREE.PlaneGeometry(3,1.7,10,1);geo.translate(1.5,0,0);flags.push(add(geo,new THREE.MeshLambertMaterial({color:'#e8362b',side:THREE.DoubleSide}),0,6.1,z))};
+  const bunker=(x,z,r)=>{const m=flat(new THREE.CircleGeometry(r,24),sand,x,.07,z);m.scale.y=.65};
+  if(course.par){green(course.pin,13);bunker(17*course.side,course.pin-8,7);bunker(-18*course.side,course.pin+4,6);if(course.par>3){bunker(-21*course.side,230,9);bunker(22*course.side,260,8)}}
+  else [50,100,150,200,250,300].forEach(z=>{green(z,z<200?8:11);
+    add(new THREE.PlaneGeometry(9,4.5),new THREE.MeshBasicMaterial({map:tex(256,128,g=>{g.fillStyle='#14161b';g.fillRect(0,0,256,128);g.fillStyle='#fff';g.font='700 90px sans-serif';g.textAlign='center';g.fillText(z,128,95)})}),-24,3.5,z)});
+  const shade=B({map:puff('rgba(0,0,0,.55)')});
+  const leaf=new THREE.IcosahedronGeometry(1,3),lp=leaf.attributes.position,col=[];
+  for(let i=0;i<lp.count;i++){const x=lp.getX(i),y=lp.getY(i),z=lp.getZ(i),k=1+.16*Math.sin(x*9+y*4)*Math.sin(y*8+z*5)+.1*Math.sin(z*17+x*13),v=.65+.35*(y+1)/2;lp.setXYZ(i,x*k,y*k,z*k);col.push(v,v,v)}
+  leaf.setAttribute('color',new THREE.Float32BufferAttribute(col,3));leaf.computeVertexNormals();
+  const N=260,crowns=new THREE.InstancedMesh(leaf,L({vertexColors:true}),N*5),trunks=new THREE.InstancedMesh(new THREE.CylinderGeometry(.3,.55,5,7),L({color:'#4a3728'}),N),o=new THREE.Object3D(),tint=(course.trees||['#2c5a2a','#376b2f','#47762f','#24492b']).map(c=>new THREE.Color(c));
+  const put=(m,i,x,y,z,a,b)=>{o.position.set(x,y,-z);o.scale.set(a,b,a);o.rotation.y=Math.random()*6;o.updateMatrix();m.setMatrixAt(i,o.matrix)};
+  for(let i=0;i<N;i++){const side=i%2?1:-1,x=side*(width/2+14+Math.random()**1.5*80),z=Math.random()*620-10,h=2.2+Math.random()*2.2;put(trunks,i,x,2.5,z,1,1);
+    for(let j=0;j<5;j++){const r=h*(j?.6+Math.random()*.25:1);put(crowns,i*5+j,x+(j?rnd(h*.8):0),4+h*.7+(j?rnd(h*.6):0),z+(j?rnd(h*.8):0),r,r*.95);crowns.setColorAt(i*5+j,tint[i%4])}}
+  [crowns,trunks].forEach(m=>{m.castShadow=true;m.frustumCulled=false;sc.add(m)});
+  if(course.water){const water=flat(new THREE.CircleGeometry(16,48),new THREE.MeshPhongMaterial({color:'#2d6585',specular:'#cfe8ff',shininess:120}),36*course.side,.05,course.pin*.6);water.scale.y=1.7}
+  for(let i=0;i<26;i++){const h=40+Math.random()*80;add(new THREE.SphereGeometry(h*1.6,32,16),L({color:'#5d7f8c'}),-900+i*72+rnd(30),-h*1.1,850+rnd(90))}
+  const cloud=puff('rgba(255,255,255,.85)');
+  for(let i=0;i<45;i++){const s=new THREE.Sprite(new THREE.SpriteMaterial({map:cloud,fog:false,depthWrite:false}));s.scale.set(90+Math.random()*120,28+Math.random()*25,1);s.position.set(rnd(700),110+Math.random()*130,-700-Math.random()*200);sc.add(s)}
+  const ball=add(new THREE.SphereGeometry(.14,20,14),new THREE.MeshPhongMaterial({color:'#fff',emissive:'#555',shininess:80}),0,.14,0);
+  const blob=flat(new THREE.PlaneGeometry(1,1),shade,0,.1,0);
+  let tracer=null,raf,anim=null,from={x:0,z:0},look=new THREE.Vector3();
+  const size=()=>{const k=Math.max(1,cam.position.distanceTo(ball.position)/22);ball.scale.setScalar(k);blob.position.set(ball.position.x,.1,ball.position.z);blob.scale.setScalar(k*.55/(1+ball.position.y*.04))};
+  const home=()=>{cam.position.set(from.x,3.4,-from.z+9);look.set(from.x*.5,3,-from.z-45);ball.position.set(from.x,.14*1.0,-from.z)};
+  home();
+  const clear=()=>{if(tracer){sc.remove(tracer);tracer.geometry.dispose();tracer=null}};
+  const tick=()=>{raf=requestAnimationFrame(tick);
+    const w=el.clientWidth,h=el.clientHeight,now=performance.now();if(w&&size0!==w+'x'+h){size0=w+'x'+h;R.setSize(w,h,false);R.domElement.style.cssText='width:100%;height:100%';cam.aspect=w/h;cam.updateProjectionMatrix()}
+    flags.forEach(f=>{const p=f.geometry.attributes.position;for(let i=0;i<p.count;i++)p.setZ(i,Math.sin(p.getX(i)*1.6-now/300)*.08*p.getX(i));p.needsUpdate=true});
+    if(anim){const n=anim.pts.length-1,i=Math.min(n,(now-anim.t0)/25),j=Math.floor(i),q=ball.position;
+      q.lerpVectors(anim.pts[j],anim.pts[Math.min(n,j+1)],i-j);tracer.geometry.setDrawRange(0,Math.floor(i/n*anim.seg)*36);
+      const lag=Math.min(1,(now-anim.t0)/2500);
+      cam.position.lerp(new THREE.Vector3(from.x+(q.x-from.x)*.75,3.4+q.y*.65,-from.z+9+(q.z+from.z+12)*lag),.06);look.lerp(q,.18);
+      if(i===n&&now-anim.t0>n*25+900){const d=anim.done;anim=null;d()}}
+    size();cam.lookAt(look);R.render(sc,cam)};tick();
+  return {shoot(f,at,done){
+      from={x:at.x,z:at.z};const pts=f.pts.map(p=>new THREE.Vector3(at.x+p[0],p[1]+.14,-(at.z+p[2])));
+      const a=pts[pts.length-1].clone(),end=new THREE.Vector3(at.x+f.offline,.14,-(at.z+f.total)),roll=a.distanceTo(end),N=Math.round(40+Math.min(80,roll*5));
+      for(let i=1;i<=N;i++){const k=i/N,p=a.clone().lerp(end,1-(1-k)**2);p.y=.14+(k<.6?Math.abs(Math.sin(k/.6*Math.PI*3))*Math.min(3,f.apex/40)*(1-k/.6)**2:0);pts.push(p)}
+      clear();const curve=new THREE.CatmullRomCurve3(pts);curve.getPointAt=u=>curve.getPoint(u);curve.getTangentAt=u=>curve.getTangent(u);
+      const seg=Math.min(900,pts.length*2);
+      tracer=new THREE.Mesh(new THREE.TubeGeometry(curve,seg,.09,6),B({color:'#ffffff',opacity:.85,fog:false}));tracer.geometry.setDrawRange(0,0);sc.add(tracer);
+      home();crack();anim={pts,seg,t0:performance.now(),done};},
+    reset(){clear();from={x:0,z:0};home()},
+    destroy(){cancelAnimationFrame(raf);R.dispose()}};
+}
+
+/* ---------- swing math on MediaPipe landmarks ---------- */
+const mid=(l,a,b)=>({x:(l[a].x+l[b].x)/2,y:(l[a].y+l[b].y)/2});
+const turn=(a,b,i,j)=>{const ang=w=>Math.atan2(w[j].z-w[i].z,w[j].x-w[i].x);let d=(ang(b)-ang(a))*180/Math.PI;return Math.abs(((d+540)%360)-180)};
+function sample(res,t,W,H){
+  const l=res.poseLandmarks.map(p=>({x:p.x*W,y:p.y*H,v:p.visibility}));
+  const sh=mid(l,11,12),hip=mid(l,23,24),ank=mid(l,27,28);
+  return {t,l,w:res.poseWorldLandmarks,hand:mid(l,15,16),head:l[0],hip,
+    spine:Math.atan2(Math.abs(sh.x-hip.x),hip.y-sh.y)*180/Math.PI, feet:Math.min(l[27].v,l[28].v)>.5, body:Math.min(l[27].v,l[28].v)>.5?Math.abs(ank.y-l[0].y)*1.1:Math.hypot(sh.x-hip.x,sh.y-hip.y)*3.1};
+}
+function analyze(a,top,imp,frames,c){
+  const mpp=c.height*.0254/a.body, down=frames.filter(f=>f.t>=top.t&&f.t<=imp.t), back=frames.filter(f=>f.t>=a.t&&f.t<top.t);
+  let path='Face-on: n/a', deg=0;
+  if(c.view==='dtl'&&down.length>1&&back.length){
+    const side=Math.sign((c.ball.x*c.W)-a.hip.x)||1;
+    const diffs=down.slice(0,-1).map(d=>{const b=back.reduce((m,f)=>Math.abs(f.hand.y-d.hand.y)<Math.abs(m.hand.y-d.hand.y)?f:m);return (d.hand.x-b.hand.x)*side});
+    const off=diffs.reduce((s,x)=>s+x,0)/diffs.length*mpp;
+    deg=clamp(-off*30,-8,8); path=Math.abs(deg)<2?'Neutral':deg>0?'In-to-out':'Out-to-in';
+  }
+  return {tempo:(top.t-a.t)/Math.max(.05,imp.t-top.t), sTop:turn(a.w,top.w,11,12), hTop:turn(a.w,top.w,23,24),
+    sImp:turn(a.w,imp.w,11,12), hImp:turn(a.w,imp.w,23,24), spine:a.spine, spineD:imp.spine-a.spine,
+    sway:(imp.head.x-a.head.x)*mpp/.0254, path, deg};
+}
+/* find the swing in a whole clip: fastest downward hand movement = downswing */
+function findSwing(fr){
+  if(fr.length<8)return null;
+  const body=fr.map(f=>f.body).sort((a,b)=>a-b)[fr.length>>1];fr.forEach(f=>f.body=body);
+  const Y=f=>f.hand.y;let best=-1,max=.6;
+  for(let i=2;i<fr.length-2;i++){const a=fr[i-2],b=fr[i+2],v=(Y(b)-Y(a))/(b.t-a.t)/body;if(v>max){max=v;best=i}}
+  if(best<0)return null;
+  const t=fr[best].t, top=fr.filter(f=>f.t>=t-1.5&&f.t<=t).reduce((m,f)=>Y(f)<Y(m)?f:m);
+  const pre=fr.filter(f=>f.t>=top.t-3&&f.t<=top.t-.25);if(!pre.length)return null;
+  const low=Math.max(...pre.map(Y));let i=pre.map(f=>Y(f)>=low-body*.04).lastIndexOf(true);
+  while(i>0&&Math.hypot(pre[i].hand.x-pre[i-1].hand.x,Y(pre[i])-Y(pre[i-1]))/(pre[i].t-pre[i-1].t)/body>.15)i--;
+  const a=pre[i];if(Y(a)-Y(top)<body*.15)return null;
+  const post=fr.filter(f=>f.t>top.t&&f.t<=top.t+.8);if(!post.length)return null;
+  const imp=post.find(f=>Y(f)>=Y(a)-body*.06)||post.reduce((m,f)=>Y(f)>Y(m)?f:m);
+  return {a,top,imp};
+}
+/* follow a small bright object leaving the ball spot after impact */
+async function trackBall(v,seek,t0,ball){
+  const W=480,H=Math.round(W*v.videoHeight/v.videoWidth),cv=document.createElement('canvas');cv.width=W;cv.height=H;
+  const g=cv.getContext('2d',{willReadFrequently:true}),bx=ball.x*W,by=ball.y*H,path=[];let prev=null;
+  for(let t=Math.max(0,t0-.1);t<t0+.7&&t<(v.duration||t0+1);t+=1/30){
+    await seek(t);g.drawImage(v,0,0,W,H);const px=g.getImageData(0,0,W,H).data,gr=new Uint8Array(W*H),on=new Uint8Array(W*H);
+    for(let i=0;i<W*H;i++){gr[i]=(px[i*4]+px[i*4+1]*2+px[i*4+2])/4;if(prev&&gr[i]>120&&gr[i]-prev[i]>30)on[i]=1}
+    const blobs=[];for(let i=0;i<W*H;i++){if(!on[i])continue;let st=[i],n=0,x=0,y=0;on[i]=0;
+      while(st.length){const k=st.pop();n++;x+=k%W;y+=k/W|0;for(const q of [k-1,k+1,k-W,k+W])if(on[q]){on[q]=0;st.push(q)}}
+      if(n>1&&n<60)blobs.push({x:x/n,y:y/n,t})}
+    prev=gr;
+    const last=path[path.length-1]||{x:bx,y:by};
+    const ok=blobs.filter(b=>{const d=Math.hypot(b.x-last.x,b.y-last.y);if(b.y>by-4||d<5||d>W*.45)return false;
+      if(!path.length)return true;const a=Math.atan2(b.y-by,b.x-bx)-Math.atan2(last.y-by,last.x-bx);
+      return Math.abs(Math.atan2(Math.sin(a),Math.cos(a)))<.3&&Math.hypot(b.x-bx,b.y-by)>Math.hypot(last.x-bx,last.y-by)})
+      .sort((a,b)=>Math.hypot(a.x-last.x,a.y-last.y)-Math.hypot(b.x-last.x,b.y-last.y));
+    if(ok[0])path.push(ok[0]);
+  }
+  return path.length>2?{path,W,H,bx,by}:null;
+}
+function peakHand(fr,height){ let m=0; for(let i=2;i<fr.length;i++){const a=fr[i-2],b=fr[i],dt=b.t-a.t;
+  if(dt>0&&dt<.4) m=Math.max(m,Math.hypot(b.hand.x-a.hand.x,b.hand.y-a.hand.y)*(height*.0254/b.body)/dt)} return m*MPH; }
+
+const Tile=({label,val,unit})=>html`<div className="bg-[#14161b] border border-[#23262d] rounded-2xl px-4 py-3 text-center">
+  <div className="text-xs text-zinc-400">${label}</div><div className="num text-2xl xl:text-3xl font-semibold mt-1">${val??'–'}<span className="text-sm font-normal text-zinc-500 ml-1">${val!=null?unit:''}</span></div></div>`;
+
+function App(){
+  const height=69;
+  const [mode,setMode]=useState('lab'),[club,setClub]=useState('7i'),[view,setView]=useState('dtl'),[courseId,setCourse]=useState('c0');
+  const [ball,setBall]=useState({x:.5,y:.85}),[picking,setPick]=useState(false);
+  const [shot,setShot]=useState(null),[shots,setShots]=useState([]),[swing,setSwing]=useState(null),[status,setStatus]=useState('Tap Record swing, or load a video.');
+  const [aspect,setAspect]=useState(16/9),[source,setSource]=useState(null),[tool,setTool]=useState(null),[time,setTime]=useState(0),[dur,setDur]=useState(0),[rate,setRate]=useState(.5);
+  const [lie,setLie]=useState({x:0,z:0,n:0}),[busy,setBusy]=useState(false),[rec,setRec]=useState(null);
+  const vid=useRef(),ov=useRef(),draw=useRef(),el=useRef(),scene=useRef(),S=useRef({}),frames=useRef([]),sw=useRef({s:'wait'}),det=useRef({}),marks=useRef([]),pts=useRef([]),found=useRef(false);
+  const [hi,setHi]=useState(0),[card,setCard]=useState([]);
+  const [players,setPlayers]=useState(1),[turn,setTurn]=useState(0),[over,setOver]=useState(false);
+  const cid=mode==='range'?'range':courseId, holes=COURSES[cid].holes, course=holes[hi]||holes[0], wind={mph:5,dir:90};
+  const total=p=>card.reduce((t,h)=>t+(h&&h[p]||0),0), fmt=v=>v>0?'+'+v:v||'E';
+  const fresh=()=>{setLie({x:0,z:0,n:0});setShot(null);setStatus('');scene.current&&scene.current.reset()};
+  const newGame=()=>{setHi(0);setTurn(0);setCard([]);setOver(false);fresh()};
+  const skip=()=>{const c=[...card];delete c[hi];setCard(c);setTurn(0);if(hi===holes.length-1)setOver(true);else setHi(hi+1);fresh()};
+  const go=m=>{setMode(m);setTurn(0);fresh();if(m!=='lab'&&source!=='live')camera()};
+  useEffect(()=>{scene.current=makeScene(el.current,course);setLie({x:0,z:0,n:0});return()=>scene.current.destroy()},[cid,hi]);
+
+  const tip=React.useMemo(()=>{
+    const left=Math.hypot(lie.x,course.pin-lie.z);
+    const all=Object.entries(CLUBS).map(([name,[cs,smash,launch,spin]])=>({name,d:fly({ball:cs*smash,launch,dir:0,spin,axis:0},wind).total}));
+    const best=all.reduce((m,c)=>Math.abs(c.d-left)<Math.abs(m.d-left)?c:m);
+    return {name:best.name,left,easy:best.d>left*1.2};
+  },[lie,cid,hi]);
+  function hit(m){
+    if(S.current.busy)return; S.current.busy=true; setBusy(true);
+    const [cs,smash,la,spin]=CLUBS[club], clubSpeed=m.clubSpeed||cs, dir=m.dir??rnd(3);
+    const s={club,clubSpeed,measured:!!m.clubSpeed,smash,ball:clubSpeed*smash,launch:la,dir,axis:clamp(dir*1.5,-15,15),spin,src:m.clubSpeed?'Camera speed':m.src?'Typical speed':'Test'};
+    const aim=course.par?Math.atan2(-lie.x,course.pin-lie.z):0, f=fly(s,wind), c=Math.cos(aim), n=Math.sin(aim);
+    const rot=(x,z)=>[x*c+z*n,z*c-x*n];
+    const world={...f,pts:f.pts.map(p=>{const [x,z]=rot(p[0],p[2]);return [x,p[1],z]})};
+    [world.offline,world.total]=rot(f.offline,f.total);
+    setShot(null);setStatus('Ball in flight');
+    scene.current.shoot(world,lie,()=>{
+      const done={...s,...f,n:shots.length+1};setShot(done);setShots(x=>[...x,done]);S.current.busy=false;setBusy(false);
+      if(course.par){const x=lie.x+world.offline,z=lie.z+world.total,left=Math.hypot(x,z-course.pin),k=lie.n+1;
+        if(left<13){const score=k+2,last=hi===holes.length-1,c=[...card],more=turn<players-1;
+          c[hi]=[...(c[hi]||[])];c[hi][turn]=score-course.par;setCard(c);
+          S.current.busy=true;setBusy(true);
+          setStatus(`${players>1?'Player '+(turn+1):'Hole '+(hi+1)}: ${score} with two putts.`+(more?` Player ${turn+2} is up next.`:''));
+          setTimeout(()=>{S.current.busy=false;setBusy(false);
+            if(more){setTurn(turn+1);fresh()}else if(last){setOver(true);setStatus('')}else{setTurn(0);setHi(hi+1);fresh()}},4000)}
+        else{setLie({x,z,n:k});setStatus(`${left.toFixed(0)} yd to the pin`)}}
+      else setStatus(`${f.carry.toFixed(0)} yd carry`);
+    });
+  }
+  function result(a,hand){
+    const [cs,smash,la,spin,ratio]=CLUBS[club];found.current=true;
+    const clubSpeed=hand>8?clamp(hand*ratio,30,135):null;
+    setSwing({...a,hand,clubSpeed,...(clubSpeed?{ball:clubSpeed*smash,carry:fly({ball:clubSpeed*smash,launch:la,dir:0,spin,axis:0},{mph:0,dir:0}).carry}:{})});
+    setStatus(clubSpeed?'Swing analyzed':'Swing found, but your hands were too hard to track for a speed.');
+  }
+  Object.assign(S.current,{mode,club,view:mode!=='lab'?'screen':view,height,ball,source,hit,result,armed:mode!=='lab'&&source==='live'&&!picking});
+
+  const [auto,setAuto]=useState(false),lastHit=useRef(0),count=useRef(0);
+  useEffect(()=>{
+    if(!auto||mode!=='lab'||source!=='live')return;
+    setStatus('Auto mode on. Hold still, then swing.');
+    const id=setInterval(()=>{
+      const c=S.current,now=performance.now()/1000;
+      const fr=frames.current.filter(f=>f.t>now-6&&f.t>lastHit.current+1).map(f=>({...f})),k=findSwing(fr);
+      if(!k||now-k.imp.t<.8)return;
+      const hand=peakHand(fr.filter(f=>f.t>=k.top.t&&f.t<=k.imp.t+.1),c.height);if(hand<8)return;
+      lastHit.current=k.imp.t;
+      c.result(analyze(k.a,k.top,k.imp,fr,{...c,W:vid.current.videoWidth}),hand);
+      setStatus(`Swing ${++count.current} done. Swing again when ready.`);
+    },700);
+    return()=>clearInterval(id);
+  },[auto,mode,source]);
+
+  useEffect(()=>{
+    let pose=null,alive=true,last=-1,raf;const small=document.createElement('canvas'),g=small.getContext('2d',{willReadFrequently:true});
+    function onPose(res){
+      const c=S.current,v=vid.current,o=ov.current,x=o.getContext('2d'),W=v.videoWidth,H=v.videoHeight;
+      o.width=W;o.height=H;const bx=c.ball.x*W,by=c.ball.y*H;
+      x.lineWidth=Math.max(2,W/400);x.strokeStyle='#60a5fa';x.strokeRect(bx-W*.035,by-W*.035,W*.07,W*.07);
+      if(!res.poseLandmarks||!res.poseWorldLandmarks)return;
+      const s=sample(res,c.source==='file'?v.currentTime:performance.now()/1000,W,H),buf=frames.current;
+      if(buf.length&&(s.t<buf[buf.length-1].t||s.t-buf[buf.length-1].t>1)){buf.length=0;sw.current={s:'wait'};pts.current=[]}
+      buf.push(s);while(buf.length>600)buf.shift();
+      x.strokeStyle='#ffffff';[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]].forEach(([a,b])=>{x.beginPath();x.moveTo(s.l[a].x,s.l[a].y);x.lineTo(s.l[b].x,s.l[b].y);x.stroke()});
+      c.got=s;
+      if(c.trail&&c.source==='file'){x.strokeStyle='#f97316';x.beginPath();x.moveTo(bx,by);c.trail.list.filter(q=>q.t<=v.currentTime+.01).forEach(q=>x.lineTo(q.x*W,q.y*H));x.stroke()}
+      if(c.source!=='file'||!c.path)return;
+      const p=c.path.list.filter(f=>f.t<=v.currentTime+.01);for(let i=1;i<p.length;i++){x.strokeStyle=p[i].t>c.path.top?'#ff4b2b':'#37c8ff';x.beginPath();x.moveTo(p[i-1].hand.x,p[i-1].hand.y);x.lineTo(p[i].hand.x,p[i].hand.y);x.stroke()}
+    }
+    /* ball leaves the zone and comes toward the screen */
+    function impact(){
+      const c=S.current,v=vid.current,d=det.current;
+      if(!c.armed||c.busy){d.ref=d.prev=d.track=d.last=null;d.still=0;return}
+      const W=160,H=Math.round(160*v.videoHeight/v.videoWidth);small.width=W;small.height=H;g.drawImage(v,0,0,W,H);
+      const px=g.getImageData(0,0,W,H).data,gray=new Float32Array(W*H);for(let i=0;i<W*H;i++)gray[i]=px[i*4]*.3+px[i*4+1]*.6+px[i*4+2]*.1;
+      const bx=Math.round(c.ball.x*W),by=Math.round(c.ball.y*H),zone=[];for(let y=-3;y<=3;y++)for(let x=-3;x<=3;x++)zone.push(gray[(by+y)*W+bx+x]||0);
+      const mean=a=>a.reduce((s,z)=>s+z,0)/a.length;
+      if(d.track){
+        let sx=0,sy=0,n=0;for(let i=0;i<W*H;i++)if(gray[i]>170&&gray[i]-d.prev[i]>45&&(i/W|0)<by){sx+=i%W;sy+=i/W|0;n++}
+        if(n>0&&n<150)d.track.push([sx/n-bx,sy/n-by]);
+        if(performance.now()-d.t0>250){
+          const m={src:'Camera'},a=d.track[d.track.length-1],hs=peakHand(frames.current.slice(-45),c.height);
+          if(hs>8)m.clubSpeed=clamp(hs*CLUBS[c.club][4],30,135);
+          if(a)m.dir=clamp(Math.atan2(a[0],-a[1])*30/Math.PI,-15,15); // camera is behind the golfer
+          d.track=d.ref=d.last=null;d.still=0;c.hit(m);
+        }
+      }else{
+        const move=d.last?zone.reduce((s,z,i)=>s+Math.abs(z-d.last[i]),0)/49:99;d.still=move<6?(d.still||0)+1:0;d.last=zone;
+        if(d.still>12){if(!d.ref)setStatus('Ball locked. Swing when ready.');d.ref=zone}
+        if(d.ref&&mean(d.ref)-mean(zone)>25){d.track=[];d.t0=performance.now()}
+      }
+      d.prev=gray;
+    }
+    async function loop(){
+      if(!alive)return;const v=vid.current;
+      try{if(!S.current.scanning&&v.readyState>=2&&v.currentTime!==last){last=v.currentTime;impact();
+        if(!S.current.posing){S.current.posing=true;getPose().send({image:v}).catch(()=>setStatus('Body tracking is not available here.')).finally(()=>S.current.posing=false)}}}catch(e){setStatus('Tracking failed to load. Check your connection and reload.')}
+      raf=requestAnimationFrame(loop);
+    }
+    function getPose(){
+        if(!pose){pose=new Pose({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/${f}`});pose.setOptions({modelComplexity:1,smoothLandmarks:true,minDetectionConfidence:.5,minTrackingConfidence:.5});pose.onResults(onPose)}
+        return pose;
+    }
+    S.current.getPose=getPose;
+    loop();return()=>{alive=false;cancelAnimationFrame(raf);pose&&pose.close()};
+  },[]);
+
+  const stop=()=>{const v=vid.current;v.srcObject&&v.srcObject.getTracks().forEach(t=>t.stop());v.srcObject=null};
+  async function camera(){
+    try{const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},frameRate:{ideal:60}},audio:false});
+      stop();const v=vid.current;v.removeAttribute('src');v.srcObject=s;await v.play();setSource('live');return s}
+    catch(e){setStatus('Camera not available. Allow it, or open this page in a computer browser.')}
+  }
+  function clip(blob){
+    stop();frames.current=[];sw.current={s:'wait'};pts.current=[];found.current=false;setSwing(null);setSource('file');setStatus('Analyzing your swing');
+    const v=vid.current;S.current.path=null;v.src=URL.createObjectURL(blob);v.onloadedmetadata=async()=>{v.onloadedmetadata=null;try{await v.play();v.pause()}catch(e){}scan()};v.load();
+  }
+  async function scan(){
+    const v=vid.current,c=S.current;if(c.scanning)return;c.scanning=true;c.path=null;c.trail=null;setSwing(null);v.pause();
+    const seek=t=>new Promise(r=>{const done=()=>{clearTimeout(k);v.removeEventListener('seeked',done);r()},k=setTimeout(done,1500);v.addEventListener('seeked',done);v.currentTime=t});
+    try{
+      if(!isFinite(v.duration)){await seek(1e7);await seek(0)}
+      const end=Math.min(isFinite(v.duration)?v.duration:8,20),all=[];setDur(end);
+      for(let t=.001;t<end;t+=1/30){
+        await seek(t);c.got=null;await c.getPose().send({image:v});if(c.got)all.push({...c.got,t});
+        setStatus(`Analyzing ${Math.round(t/end*100)}%`);
+      }
+      const k=findSwing(all);
+      if(!k){setStatus(all.length<end*15?'I lost track of your body. Film farther back with head to feet in frame.':'No downswing found. Use a clip with one full swing at normal speed.')}
+      else{
+        c.result(analyze(k.a,k.top,k.imp,all,{...c,W:v.videoWidth}),peakHand(all.filter(f=>f.t>=k.top.t&&f.t<=k.imp.t+.1),c.height));
+        c.path={list:all.filter(f=>f.t>=k.a.t&&f.t<=k.imp.t+.4),top:k.top.t};
+        
+        if(c.ballSet){
+          setStatus('Looking for the ball');
+          const tr=await trackBall(v,seek,k.imp.t,c.ball);
+          if(!tr)setStatus('Ball not seen. Numbers come from your swing.');
+          else{
+            const {path,bx,by,W}=tr,a=path[0],b=path[1],z=path[path.length-1],out={tracked:true};
+            const mpp=c.height*.0254/(k.a.body*W/v.videoWidth);
+            if(c.view==='face'){
+              out.launch=clamp(Math.atan2(by-a.y,Math.abs(a.x-bx))*180/Math.PI,3,50);
+              const mph=Math.hypot(b.x-a.x,b.y-a.y)*mpp/(b.t-a.t)*MPH;if(mph>30&&mph<190)out.ball=mph;
+            }else out.dir=clamp(Math.atan2(z.x-bx,by-z.y)*180/Math.PI*.3,-15,15);
+            c.trail={list:path.map(q=>({x:q.x/tr.W,y:q.y/tr.H,t:q.t}))};
+            setSwing(old=>{if(!old)return old;const [,smash,la,spin]=CLUBS[c.club],sp=out.ball||old.ball,launch=out.launch||la;
+              return {...old,...out,ball:sp,launch,carry:sp?fly({ball:sp,launch,dir:0,spin,axis:0},{mph:0,dir:0}).carry:undefined}});
+            setStatus('Ball tracked');
+          }
+        }else setStatus('For ball tracking, tap Set ball and tap your ball.');
+        await seek(k.imp.t);
+      }
+    }catch(e){setStatus('Analysis failed: '+e.message)}
+    c.scanning=false;await c.getPose().send({image:v});
+  }
+  const mrRef=useRef(),cancel=useRef(false);
+  function stopAll(){
+    setAuto(false);cancel.current=true;
+    if(mrRef.current&&mrRef.current.state==='recording'){mrRef.current.stop();return}
+    setRec(null);stop();setSource(null);const o=ov.current;o.getContext('2d').clearRect(0,0,o.width,o.height);setStatus('Recording stopped.');
+  }
+  async function record(){
+    cancel.current=false;
+    if(!window.MediaRecorder){setStatus('This browser cannot record. Use Load video.');return}
+    const s=await camera();if(!s)return;const wait=ms=>new Promise(r=>setTimeout(r,ms));
+    for(let i=5;i>0;i--){if(cancel.current)return;setRec('Get set: '+i);await wait(1000)}
+    if(cancel.current)return;
+    const mr=new MediaRecorder(s),parts=[];mr.ondataavailable=e=>parts.push(e.data);mr.onstop=()=>{setRec(null);clip(new Blob(parts,{type:mr.mimeType}))};
+    mrRef.current=mr;mr.start();for(let i=8;i>0;i--){if(mr.state!=='recording')return;setRec('Recording: '+i);await wait(1000)}if(mr.state==='recording')mr.stop();
+  }
+  const step=n=>{const v=vid.current;v.pause();v.currentTime=clamp(v.currentTime+n/30,0,v.duration||1e4)};
+  function tap(e){
+    const c=draw.current,r=c.getBoundingClientRect(),p={x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height};
+    if(picking){setBall(p);S.current.ballSet=true;setPick(false);if(source==='file'){S.current.ball=p;scan()}return}
+    if(!tool)return;const m=marks.current;let cur=m[m.length-1];
+    if(!cur||cur.done||cur.tool!==tool){cur={tool,p:[]};m.push(cur)}
+    cur.p.push(p);cur.done=cur.p.length===(tool==='angle'?3:2);paint();
+  }
+  function paint(){
+    const c=draw.current;c.width=vid.current.videoWidth||1280;c.height=vid.current.videoHeight||720;const g=c.getContext('2d');g.strokeStyle=g.fillStyle='#60a5fa';g.lineWidth=c.width/300;g.font=`700 ${c.width/30}px sans-serif`;
+    marks.current.forEach(m=>{const q=m.p.map(p=>[p.x*c.width,p.y*c.height]);q.forEach(([x,y])=>g.fillRect(x-4,y-4,8,8));if(q.length<2)return;g.beginPath();
+      if(m.tool==='circle')g.arc(...q[0],Math.hypot(q[1][0]-q[0][0],q[1][1]-q[0][1]),0,7);else{g.moveTo(...q[0]);q.slice(1).forEach(p=>g.lineTo(...p))}g.stroke();
+      if(q.length===3){const a=i=>Math.atan2(q[i][1]-q[1][1],q[i][0]-q[1][0]);let d=Math.abs(a(0)-a(2))*180/Math.PI;g.fillText((d>180?360-d:d).toFixed(0)+'°',q[1][0]+10,q[1][1])}});
+  }
+
+  const f0=(v,d=0)=>v==null?null:v.toFixed(d), side=v=>v==null?null:`${Math.abs(v).toFixed(0)}${v<0?'L':'R'}`;
+  const Btn=(label,on,fn,off)=>html`<button key=${label} className=${on?'on':''} onClick=${fn} disabled=${off}>${label}</button>`;
+  const sim=mode!=='lab';
+  return html`<main className="p-3 max-w-[1920px] mx-auto">
+    <header className="flex flex-wrap gap-2 items-center justify-center mb-3">
+      <h1 className="num text-3xl w-full text-center">Bay One</h1>
+      ${Btn('Swing analyzer',!sim,()=>go('lab'),!!rec||busy)}${Btn('Golf simulator',mode==='sim',()=>go('sim'),!!rec||busy)}${Btn('Driving range',mode==='range',()=>go('range'),!!rec||busy)}
+      <select value=${club} onChange=${e=>setClub(e.target.value)}>${Object.keys(CLUBS).map(k=>html`<option key=${k}>${k}</option>`)}</select>
+      ${mode==='sim'&&html`<${React.Fragment}>${Btn('Solo',players===1,()=>{setPlayers(1);newGame()},busy)}${Btn('Multiplayer',players>1,()=>{if(players===1){setPlayers(2);newGame()}},busy)}
+        ${players>1&&html`<select value=${players} disabled=${busy} onChange=${e=>{setPlayers(+e.target.value);newGame()}}>${[2,3,4].map(n=>html`<option key=${n} value=${n}>${n} players</option>`)}</select>`}
+        ${Btn('Next hole',false,skip,busy||over)}<//>`}
+      ${mode==='sim'&&html`<select value=${courseId} disabled=${busy} onChange=${e=>{setCourse(e.target.value);newGame()}}>${Object.entries(COURSES).filter(([k])=>k!=='range').map(([k,c])=>html`<option key=${k} value=${k}>${c.name}</option>`)}</select>`}
+      ${Btn('Stop recording',false,stopAll,!rec&&source!=='live')}${Btn('Set ball',picking,()=>setPick(!picking))}
+      ${Btn('Full screen',false,()=>{const d=document.documentElement;const full=d.requestFullscreen||d.webkitRequestFullscreen;if(full)full.call(d);else setStatus('iPhone full screen: tap Share, then Add to Home Screen.')})}
+      ${sim&&Btn('Test shot',false,()=>hit({}),busy)}
+    </header>
+    ${sim&&html`<p className="text-center text-sm text-zinc-300 mb-2">Put your camera behind you, facing your target, so it can track your swing. Your ball flight and numbers show on this screen.</p>`}
+    <div className=${sim?'relative':'grid gap-3 lg:grid-cols-3'}>
+      <div className="relative" style=${{display:sim?'block':'none'}}>
+        <div ref=${el} className="w-full aspect-video max-h-[80vh]"/>
+        ${status&&!/Camera|Record swing|Body tracking/.test(status)&&html`<div className="absolute top-2 left-2 text-sm bg-black/60 rounded-full px-3 py-1">${status}</div>`}
+        ${shot&&html`<div className="absolute bottom-2 left-2 max-w-[60%] bg-black/60 rounded-lg px-2 py-1 grid grid-cols-2 gap-x-3 text-[10px] sm:text-sm leading-snug pointer-events-none">
+          ${[['Carry',f0(shot.carry)+' yd'],['Total',f0(shot.total)+' yd'],['Ball',f0(shot.ball)+' mph'],['Club',f0(shot.clubSpeed)+' mph'],['Offline',side(shot.offline)+' yd'],['Apex',f0(shot.apex)+' ft']].map(([k,v])=>html`<div key=${k}><span className="text-zinc-400">${k}</span> <b>${v}</b></div>`)}</div>`}
+        ${course.par&&html`<div className="absolute left-2 top-10 text-[11px] sm:text-sm bg-black/60 rounded-xl px-4 py-2 text-center pointer-events-none">Hole ${hi+1}/${holes.length} · Par ${course.par} · ${course.pin} yd<br/>${Array.from({length:players},(_,p)=>html`<span key=${p} className=${'mr-3 '+(p===turn&&players>1?'font-bold text-white':'text-zinc-300')}>${players>1?'P'+(p+1):'Score'} ${fmt(total(p))}</span>`)}</div>`}
+        ${over&&mode==='sim'&&html`<div className="absolute inset-0 z-[6] bg-black/80 rounded-xl flex flex-col items-center justify-center gap-2 text-sm">
+          <b className="text-lg">Game over</b>${Array.from({length:players},(_,p)=>html`<div key=${p}>Player ${p+1}: ${fmt(total(p))}</div>`)}
+          <div>Play another game?</div><div className="flex gap-2">${Btn('Yes',true,newGame)}${Btn('No',false,()=>{newGame();go('range')})}</div></div>`}
+        ${!busy&&html`<button className="absolute top-2 right-2 !bg-black/60 !text-[11px] sm:!text-sm !px-3 !py-1" onClick=${()=>setClub(tip.name)}>${club===tip.name?'Good club: ':'Try: '}<b>${tip.name}</b> · ${tip.left.toFixed(0)} yd${tip.easy?' · easy swing':''}</button>`}
+      </div>
+      <section className=${sim?(picking?'absolute inset-0 m-auto w-4/5 h-fit z-[5]':'absolute bottom-2 right-2 w-[28%]'):'lg:col-span-2'}>
+        <div className="relative bg-black mx-auto" style=${{aspectRatio:aspect,width:`min(100%, calc(${sim&&!picking?35:70}vh * ${aspect}))`}}>
+          <video ref=${vid} playsInline muted className="absolute inset-0 w-full h-full" onLoadedMetadata=${e=>{setAspect(e.target.videoWidth/e.target.videoHeight);setDur(isFinite(e.target.duration)?e.target.duration:8)}} onTimeUpdate=${e=>setTime(e.target.currentTime)}/>
+          <canvas ref=${ov} className="absolute inset-0 w-full h-full"/><canvas ref=${draw} onPointerDown=${tap} className="absolute inset-0 w-full h-full"/>
+          ${picking&&html`<div className="absolute top-2 left-2 bg-[#60a5fa] text-black px-2 pointer-events-none">Tap the ball</div>`}
+          ${rec&&html`<div className="absolute inset-x-0 top-2 text-center num text-4xl pointer-events-none">${rec}</div>`}
+          ${sim&&source!=='live'&&html`<div role="button" onClick=${camera} className="absolute inset-0 flex flex-col items-center justify-center text-center text-[11px] sm:text-sm leading-tight bg-[#14161b] border border-[#3f3f46] rounded-xl cursor-pointer"><span className="text-xl">📷</span><span>${/Camera/.test(status)?'Camera blocked here':'Camera off'}</span><span className="text-zinc-400">${/Camera/.test(status)?'Use a web browser':'Tap to turn on'}</span></div>`}
+          ${sim&&source==='live'&&html`<div className="absolute top-1 left-1 text-[10px] sm:text-sm bg-black/70 rounded-full px-2 pointer-events-none"><span className="text-red-500">●</span> Camera on</div>`}
+          ${!source&&!sim&&!rec&&html`<label className="absolute inset-0 flex flex-col items-center justify-center gap-2 cursor-pointer bg-[#14161b] border-2 border-dashed border-[#3f3f46] rounded-xl"><span className="text-5xl font-light">+</span><span className="font-medium">Add video</span><input type="file" accept="video/*" className="hidden" onChange=${e=>e.target.files[0]&&clip(e.target.files[0])}/></label>`}
+        </div>
+        ${!sim&&html`<div className="flex flex-wrap justify-center gap-2 mt-2 text-sm">
+          ${Btn(auto?'Stop auto':'Auto mode',true,()=>{if(!auto&&source!=='live'){setSwing(null);camera()}setAuto(!auto)},!!rec)}${Btn('Record swing',false,()=>{setAuto(false);record()},!!rec)}<label className="btn">Load video<input type="file" accept="video/*" className="hidden" onChange=${e=>e.target.files[0]&&clip(e.target.files[0])}/></label>
+          ${Btn('Filmed from behind',view==='dtl',()=>setView('dtl'))}${Btn('Filmed face on',view==='face',()=>setView('face'))}
+          ${source==='file'&&html`<${React.Fragment}>${Btn('Analyze again',false,scan)}${Btn('Play / pause',false,()=>{const v=vid.current;v.paused?v.play():v.pause()})}${Btn('Back 1',false,()=>step(-1))}${Btn('Forward 1',false,()=>step(1))}
+            ${[.25,.5,1].map(r=>Btn(r+'x',rate===r,()=>{setRate(r);vid.current.playbackRate=r}))}
+            <input type="range" className="w-full" min="0" max=${dur} step="0.01" value=${time} onChange=${e=>{vid.current.pause();vid.current.currentTime=+e.target.value}}/><//>`}
+          ${['line','circle','angle'].map(t=>Btn(t[0].toUpperCase()+t.slice(1),tool===t,()=>setTool(tool===t?null:t)))}${Btn('Clear drawings',false,()=>{marks.current=[];paint()})}
+        </div>`}
+      </section>
+      ${!sim&&html`<section><p className="num text-2xl mb-2 text-center">${status}</p><div className="grid grid-cols-2 gap-2">
+        <${Tile} label="Club speed (est.)" val=${f0(swing?.clubSpeed)} unit="mph"/><${Tile} label="Carry (est.)" val=${f0(swing?.carry)} unit="yd"/>
+        <${Tile} label="Ball speed (est.)" val=${f0(swing?.ball)} unit="mph"/><${Tile} label="Launch angle" val=${f0(swing?.launch)} unit="°"/><${Tile} label="Ball tracking" val=${swing?(swing.tracked?'Yes':'No'):null} unit=""/>
+        <${Tile} label="Direction" val=${side(swing?.dir)} unit="°"/>
+        <${Tile} label="Hand speed" val=${f0(swing?.hand)} unit="mph"/>
+        <${Tile} label="Tempo (target 3.0)" val=${f0(swing?.tempo,1)} unit=": 1"/><${Tile} label="X-factor" val=${swing?f0(swing.sTop-swing.hTop):null} unit="°"/>
+        <${Tile} label="Shoulder turn, top" val=${f0(swing?.sTop)} unit="°"/><${Tile} label="Hip turn, top" val=${f0(swing?.hTop)} unit="°"/>
+        <${Tile} label="Shoulders, impact" val=${f0(swing?.sImp)} unit="°"/><${Tile} label="Hips, impact" val=${f0(swing?.hImp)} unit="°"/>
+        <${Tile} label="Spine change" val=${f0(swing?.spineD)} unit="°"/><${Tile} label="Head sway" val=${swing?f0(Math.abs(swing.sway),1):null} unit="in"/>
+        <${Tile} label="Hand path" val=${swing?.path} unit=""/></div></section>`}
+    </div>
+    ${sim&&shots.length>0&&html`<table className="w-full num text-xl text-right mt-3"><thead className="text-[#a1a1aa]"><tr>${['Shot','Club','Carry','Total','Offline','Source'].map(h=>html`<th key=${h}>${h}</th>`)}</tr></thead>
+      <tbody>${[...shots].reverse().map(s=>html`<tr key=${s.n}>${[s.n,s.club,f0(s.carry),f0(s.total),side(s.offline),s.src].map((c,i)=>html`<td key=${i}>${c}</td>`)}</tr>`)}</tbody></table>`}
+  </main>`;
+}
+ReactDOM.createRoot(document.getElementById('root')).render(html`<${App}/>`);
+</script></body></html>
